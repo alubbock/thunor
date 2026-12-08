@@ -1,18 +1,29 @@
+import contextlib
 import io
 import itertools
+import os
 import pathlib
 import re
-import warnings
+import tempfile
 from datetime import date, timedelta
 
+import h5py
 import numpy as np
 import pandas as pd
 
 from . import __name__ as package_name
 from . import __version__
+from ._hdf import child, read_attribute, read_frame, write_attribute, write_frame
 from .dip import SECONDS_IN_HOUR, _choose_dip_assay, dip_rates
 
 ZERO_TIMEDELTA = timedelta(0)
+HDF_SCHEMA_VERSION = 2
+_LEGACY_HDF_MESSAGE = (
+    'This HDF5 file was written by an earlier version of Thunor. It is no longer read '
+    'directly because doing so can execute code contained in the file. If you trust '
+    'the file, install PyTables (pip install tables) and convert it with: '
+    'python -m thunor.converters.legacy_hdf old.h5 new.h5'
+)
 ASCII_A = 65
 ALPHABET_LENGTH = 26
 WELL_ID_SEP = '__'
@@ -28,6 +39,7 @@ ANNOTATION_MSG = (
 __all__ = [
     'STANDARD_PLATE_SIZES',
     'WELL_ID_SEP',
+    'HDFReadError',
     'HtsPandas',
     'PlateData',
     'PlateFileParseException',
@@ -42,6 +54,23 @@ __all__ = [
 
 class PlateFileParseException(Exception):
     """Raised when a plate data file cannot be parsed"""
+
+
+class HDFReadError(PlateFileParseException, ValueError):
+    """Raised when an HDF5 file is invalid, unsupported or not safe to load"""
+
+
+@contextlib.contextmanager
+def _hdf_read_errors():
+    try:
+        yield
+    except (HDFReadError, MemoryError):
+        raise
+    except Exception as e:
+        # An errno indicates a file system problem, such as a missing file
+        if isinstance(e, OSError) and e.errno is not None:
+            raise
+        raise HDFReadError(f'Could not read HDF5 file: {e}') from e
 
 
 class PlateMap:
@@ -953,7 +982,7 @@ def write_vanderbilt_hts(df_data, filename, plate_width=24, plate_height=16, sep
     df.to_csv(path_or_buf=filename, sep=sep, index=False)
 
 
-def write_hdf(df_data, filename, dataset_format='fixed'):
+def write_hdf(df_data, filename):
     """
     Save a dataset to Thunor HDF5 format
 
@@ -963,25 +992,28 @@ def write_hdf(df_data, filename, dataset_format='fixed'):
         HTS dataset
     filename: str or io.BytesIO
         Output filename, or io.BytesIO instance for in-memory use
-    dataset_format: str
-        One of 'fixed' or 'table'. See pandas HDFStore docs for details
     """
-    if isinstance(filename, io.BytesIO):
-        extra_kwargs = {'driver': 'H5FD_CORE', 'driver_core_backing_store': 0}
-        filepath = 'in-memory-file'
-    else:
-        extra_kwargs = {}
-        filepath = filename
-    with pd.HDFStore(filepath, 'w', complib='zlib', complevel=9, **extra_kwargs) as hdf:
-        hdf.root._v_attrs.generator = package_name
-        hdf.root._v_attrs.generator_version = __version__
-        hdf.root._v_attrs.schema_version = 1
-        hdf.put('doses', df_data.doses_unstacked(), format=dataset_format)
-        hdf.put('assays', df_data.assays, format=dataset_format)
+    buffer = io.BytesIO()
+    with h5py.File(buffer, 'w') as hdf:
+        write_attribute(hdf, 'generator', package_name)
+        write_attribute(hdf, 'generator_version', __version__)
+        write_attribute(hdf, 'schema_version', HDF_SCHEMA_VERSION)
+        write_frame(hdf, 'doses', df_data.doses_unstacked())
+        write_frame(hdf, 'assays', df_data.assays)
         if df_data.controls is not None:
-            hdf.put('controls', df_data.controls, format=dataset_format)
-        if isinstance(filename, io.BytesIO):
-            filename.write(hdf._handle.get_file_image())
+            write_frame(hdf, 'controls', df_data.controls)
+    if isinstance(filename, io.BytesIO):
+        filename.write(buffer.getvalue())
+    else:
+        _replace_file(pathlib.Path(filename).expanduser(), buffer.getvalue())
+
+
+def _replace_file(path, content):
+    """Write a file so that any previous version survives a failure"""
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        temporary = pathlib.Path(directory) / path.name
+        temporary.write_bytes(content)
+        temporary.replace(path)
 
 
 def _stack_doses(df_doses, inplace=True):
@@ -1074,66 +1106,59 @@ def read_hdf(filename_or_buffer):
     -------
     HtsPandas
         Thunor HTS dataset
+
+    Raises
+    ------
+    HDFReadError
+        A subclass of ValueError, raised if the file is invalid, unsupported or
+        not safe to load
+
+    Notes
+    -----
+    Code contained in a file is not executed. However, a crafted file can make
+    this function exhaust memory, run indefinitely or crash, so read untrusted
+    files in a separate process with limits on memory and time.
     """
     hts_pandas = _read_hdf_unstacked(filename_or_buffer)
-    # _stack_doses expects drug/dose index levels to already be regular
-    # columns; promote the MultiIndex from the HDF5 file before stacking.
-    hts_pandas.doses.reset_index(inplace=True)
-    _stack_doses(hts_pandas.doses, inplace=True)
+    with _hdf_read_errors():
+        # _stack_doses expects drug/dose index levels to already be regular
+        # columns; promote the MultiIndex from the HDF5 file before stacking.
+        hts_pandas.doses.reset_index(inplace=True)
+        _stack_doses(hts_pandas.doses, inplace=True)
 
-    if 'dataset' in hts_pandas.doses.columns:
-        hts_pandas.doses.set_index('dataset', append=True, inplace=True)
+        if 'dataset' in hts_pandas.doses.columns:
+            hts_pandas.doses.set_index('dataset', append=True, inplace=True)
 
     return hts_pandas
 
 
+def _check_hdf_format(hdf):
+    # Earlier versions of Thunor stored DataFrames in the pandas layout
+    if 'doses' in hdf and 'pandas_type' in child(hdf, 'doses').attrs:
+        raise HDFReadError(_LEGACY_HDF_MESSAGE)
+    if 'schema_version' not in hdf.attrs:
+        raise HDFReadError('This is not a Thunor HDF5 file')
+    schema_version = read_attribute(hdf, 'schema_version')
+    if schema_version != HDF_SCHEMA_VERSION:
+        raise HDFReadError(
+            f'Unsupported HDF5 schema version {schema_version}; this version of '
+            f'thunor reads version {HDF_SCHEMA_VERSION}'
+        )
+
+
 def _read_hdf_unstacked(filename_or_buffer):
-    hdf_kwargs = {'mode': 'r'}
-    if isinstance(filename_or_buffer, (str, pathlib.Path)):
-        hdf_kwargs['path'] = filename_or_buffer
+    if isinstance(filename_or_buffer, (str, os.PathLike)):
+        filename_or_buffer = pathlib.Path(filename_or_buffer).expanduser()
     else:
         if hasattr(filename_or_buffer, 'read') and callable(filename_or_buffer.read):
             filename_or_buffer = filename_or_buffer.read()
-        hdf_kwargs.update(
-            {
-                'path': 'data.h5',
-                'driver': 'H5FD_CORE',
-                'driver_core_backing_store': 0,
-                'driver_core_image': filename_or_buffer,
-            }
-        )
-    _CURRENT_SCHEMA_VERSION = 1
-    with pd.HDFStore(**hdf_kwargs) as hdf:
-        schema_version = getattr(hdf.root._v_attrs, 'schema_version', None)
-        if schema_version is None:
-            warnings.warn(
-                'This HDF5 file has no schema_version attribute and may have been '
-                'written by an older version of thunor. If you encounter errors, '
-                'try re-exporting the data using the current version.',
-                UserWarning,
-                stacklevel=3,
-            )
-        elif schema_version > _CURRENT_SCHEMA_VERSION:
-            warnings.warn(
-                f'This HDF5 file uses schema version {schema_version}, but this '
-                f'version of thunor only supports up to version '
-                f'{_CURRENT_SCHEMA_VERSION}. Upgrade thunor to avoid compatibility '
-                f'issues.',
-                UserWarning,
-                stacklevel=3,
-            )
-        df_assays = hdf['assays']
-        try:
-            df_controls = hdf['controls']
-        except KeyError:
-            df_controls = None
-        df_doses = hdf['doses']
+        filename_or_buffer = io.BytesIO(filename_or_buffer)
 
-    # Change from plate_id to plate
-    if 'plate_id' in df_doses.index.names:
-        df_doses.index.rename('plate', level='plate_id', inplace=True)
-    elif 'plate_id' in df_doses.columns:
-        df_doses.rename(columns={'plate_id': 'plate'}, inplace=True)
+    with _hdf_read_errors(), h5py.File(filename_or_buffer, 'r') as hdf:
+        _check_hdf_format(hdf)
+        df_doses = read_frame(hdf, 'doses')
+        df_assays = read_frame(hdf, 'assays')
+        df_controls = read_frame(hdf, 'controls') if 'controls' in hdf else None
 
     return HtsPandas(df_doses, df_assays, df_controls)
 

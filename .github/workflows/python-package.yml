@@ -24,8 +24,15 @@ jobs:
     - uses: astral-sh/setup-uv@v10.4.2
       with:
         python-version: ${{ matrix.python-version }}
+    - name: Install HDF5 headers to build h5py
+      # Remove once h5py publishes wheels for Python 3.15
+      if: matrix.python-version == '3.15'
+      run: sudo apt-get update && sudo apt-get install -y libhdf5-dev pkg-config
     - name: Install dependencies
       run: uv sync --extra test
+    - name: Install PyTables to test conversion of Thunor 1.x files
+      # Deliberately not a project dependency (CVE-2026-134019)
+      run: uv pip install tables
     - name: Lint with ruff
       uses: astral-sh/ruff-action@v4.1.0
     - name: Test with pytest
