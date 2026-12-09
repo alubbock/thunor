@@ -336,7 +336,7 @@ def setup(app):
     )
 
 
-for mod_name in ('plotly', 'plotly.graph_objs', 'tables'):
+for mod_name in ('plotly', 'plotly.graph_objs'):
     sys.modules[mod_name] = mock.MagicMock()
 
 # Documents to append as an appendix to all manuals.

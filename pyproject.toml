@@ -12,7 +12,7 @@ dependencies = [
     'pandas >=3.0.2,<4',
     'plotly',
     'seaborn',
-    'tables',
+    'h5py>=3',
 ]
 readme = "README.md"
 license = "GPL-3.0-only"

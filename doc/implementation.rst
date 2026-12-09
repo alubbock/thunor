@@ -30,6 +30,7 @@ Two formats are used most often:
 
 - :func:`thunor.io.read_hdf` and :func:`thunor.io.write_hdf` preserve the full
   internal structure and are the preferred format for round-tripping datasets.
+  See :ref:`hdf5-security` for details of the file format.
 - :func:`thunor.io.read_vanderbilt_hts` and
   :func:`thunor.io.write_vanderbilt_hts` provide a tabular interchange format
   for Vanderbilt-style HTS exports (see :doc:`vanderbilt_hts_format` for
@@ -40,6 +41,42 @@ well-name decoding, unit checks, duplicate well/timepoint detection, and
 consistency checks between drug names and concentrations. That validation layer
 is important because many later functions assume the dataset is already
 structurally sound.
+
+.. _hdf5-security:
+
+HDF5 files and security
+^^^^^^^^^^^^^^^^^^^^^^^
+
+Files are written and read with h5py. They contain only numbers and UTF-8 text,
+so reading them does not involve pickle, and code contained in a file is not
+executed. Reading a file which is invalid or unsupported raises
+:class:`thunor.io.HDFReadError`.
+
+.. warning::
+
+    A crafted file can still make the HDF5 library exhaust memory, run
+    indefinitely or crash. A server which accepts files from other people must
+    read them in a separate process with limits on memory and time.
+
+Converting files from earlier versions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Files written by Thunor 1.x or earlier cannot be read directly, and those
+versions cannot read files written by this one. ``write_hdf`` no longer accepts
+``dataset_format``, ``pandas.read_hdf`` cannot open the new files, and PyTables
+is no longer installed with Thunor. Text, numbers, booleans, dates and durations
+can be stored; categorical, nullable and timezone-aware columns cannot. To
+convert an old file:
+
+.. code-block:: bash
+
+    pip install tables
+    python -m thunor.converters.legacy_hdf old.h5 new.h5
+
+.. warning::
+
+    Conversion uses PyTables, which **can execute arbitrary code** contained in
+    the file, so only convert files which you trust.
 
 Analysis pipeline
 -----------------

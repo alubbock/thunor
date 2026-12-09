@@ -164,9 +164,6 @@ def convert_ctrp(directory='.', output_file='ctrp_v2.h5'):
     Please note that the layout of wells in each plate after conversion is
     arbitrary, since this information is not in the original files.
 
-    Please make sure you have the "tables" python package installed,
-    in addition to the standard Thunor Core requirements.
-
     You can run this function at the command line to convert the files;
     assuming the two files are in the current directory, simply run::
 

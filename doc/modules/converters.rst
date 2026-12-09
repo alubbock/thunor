@@ -22,3 +22,9 @@ source files.
 
 .. automodule:: thunor.converters
     :members:
+
+Thunor 1.x HDF5 files
+---------------------
+
+.. automodule:: thunor.converters.legacy_hdf
+    :members: convert_legacy_hdf
